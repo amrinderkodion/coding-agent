@@ -2,7 +2,7 @@
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from agent import Orchestrator
-from database import CodeFile, Project
+from database import CodeFile, Project, SessionLocal
 import json
 from starlette.concurrency import run_in_threadpool # <--- CRITICAL for sync tasks
 
@@ -15,80 +15,105 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize Orchestrator globally
-agent = Orchestrator(project_name="MyProject", root_path="./my_project")
+async def broadcast_projects(ws: WebSocket):
+    db = SessionLocal()
+    projs = db.query(Project).all()
+    await ws.send_json({
+        "type": "project_list", 
+        "projects": [{"name": p.name, "path": p.root_path, "id": p.id} for p in projs]
+    })
+    db.close()
 
 @app.websocket("/ws/agent")
 async def websocket_endpoint(websocket: WebSocket):
-    # STEP 1: Accept the handshake IMMEDIATELY
     await websocket.accept()
-    print("✅ WebSocket Handshake Complete")
+    global agent
+    await broadcast_projects(websocket)
+
+    chat_history = []
 
     try:
         while True:
-            # Receive data from UI
             data = await websocket.receive_text()
-            request = json.loads(data)
-            user_prompt = request.get("prompt")
+            msg = json.loads(data)
 
-            # STEP 2: Use run_in_threadpool for synchronous agent methods
-            await websocket.send_json({"type": "status", "message": "🔄 Syncing files..."})
-            await run_in_threadpool(agent.sync_files)
+            if msg["type"] == "switch_project":
+                agent = Orchestrator(msg["name"], msg["path"])
+                chat_history = []
+                await websocket.send_json({"type": "status", "message": f"📁 Active: {msg['name']}"})
             
-            await websocket.send_json({"type": "status", "message": "🧠 Architect is planning..."})
+            elif msg["type"] == "delete_project":
+                db = SessionLocal()
+                db.query(Project).filter_by(id=msg["id"]).delete()
+                db.commit()
+                db.close()
+                await broadcast_projects(websocket)
             
-            # Offload the database query
-            all_files = await run_in_threadpool(
-                lambda: agent.db.query(CodeFile).filter_by(project_id=agent.project_id).all()
-            )
+            if msg["type"] == "change_model":
+                if agent:
+                    agent.llm.provider = msg["provider"]
+                    await websocket.send_json({"type": "status", "message": f"🤖 Model Switched to: {msg['provider'].upper()}"})
             
-            global_summary = "\n".join([f"File: {f.file_path}\nSummary: {f.summary}" for f in all_files])
-            
-            # Step 3: LLM Planning
-            plan_json = await run_in_threadpool(agent.llm.plan_task, user_prompt, global_summary)
-            target_files = json.loads(plan_json)
+            elif msg["type"] == "command":
+                if not agent:
+                    await websocket.send_json({"type": "error", "message": "Please select a project first."})
+                    continue
 
-            await websocket.send_json({
-                "type": "plan_approval",
-                "files": target_files,
-                "message": "I need to modify these files. Proceed?",
-                # We should ideally send the old/new code here for the Diff Viewer
-                "oldCode": "Loading existing code...", 
-                "newCode": "Generating suggestion..."
-            })
-
-            # 4. Wait specifically for the user's "Apply" or "Reject" click
-            # This is where it was getting stuck because the loop wasn't handled right
-            try:
-                approval_data = await websocket.receive_text()
-                approval_json = json.loads(approval_data)
+                chat_history.append({"role": "user", "content": msg["prompt"]})
                 
-                if approval_json.get("approved"):
-                    await websocket.send_json({"type": "status", "message": "✍️  Writing code..."})
-                    
-                    # Hydrate context and generate code
-                    full_context = ""
-                    for f in all_files:
-                        if f.file_path in target_files:
-                            full_context += f"--- START {f.file_path} ---\n{f.content}\n--- END {f.file_path} ---\n"
-                        else:
-                            full_context += f"File {f.file_path}: {f.summary}\n"
-                    
-                    # Use run_in_threadpool for the heavy LLM coding task
-                    solution = await run_in_threadpool(agent.llm.generate_code, user_prompt, full_context)
-                    print(data)
-                    # Apply to disk
-                    await run_in_threadpool(agent._apply_changes_to_disk, solution)
-                    
-                    await websocket.send_json({"type": "success", "message": "✅ Changes applied successfully!"})
-                else:
-                    await websocket.send_json({"type": "status", "message": "❌ Plan rejected by user."})
+                await websocket.send_json({"type": "status", "message": "🧠 Planning changes..."})
+                await run_in_threadpool(agent.sync_files)
+                
+                all_f = agent.db.query(CodeFile).filter_by(project_id=agent.project_id).all()
+                ctx = "\n".join([f"File: {f.file_path}\nSummary: {f.summary}" for f in all_f])
+                
+                plan_raw = await run_in_threadpool(agent.llm.plan_task, msg["prompt"], ctx, chat_history)
+                targets = json.loads(plan_raw)
 
-            except Exception as e:
-                await websocket.send_json({"type": "error", "message": f"Execution failed: {str(e)}"})
+                if isinstance(targets, dict): targets = targets.get("files", [])
+                clean_targets = [f["filename"] if isinstance(f, dict) else str(f) for f in targets]
+                
+                # Pre-generate code
+                full_ctx = ""
+                old_code = ""
+                for f in all_f:
+                    if f.file_path in clean_targets:
+                        full_ctx += f"--- START {f.file_path} ---\n{f.content}\n--- END ---\n"
+                        old_code = f.content
+                    else:
+                        full_ctx += f"File {f.file_path}: {f.summary}\n"
+                
+                sol_raw = await run_in_threadpool(agent.llm.generate_code, msg["prompt"], full_ctx, chat_history)
+                solution_data = json.loads(sol_raw)
 
-    except WebSocketDisconnect:
-        print("❌ Client disconnected")
+                await websocket.send_json({
+                    "type": "plan_approval",
+                    "files": clean_targets,
+                    "oldCode": old_code,
+                    "newCode": solution_data['files'][0]['content'] if solution_data['files'] else "",
+                    "solution_data": solution_data 
+                })
+
+                try:
+                    resp_raw = await websocket.receive_text()
+                    resp = json.loads(resp_raw)
+                    if resp.get("approved"):
+                        await run_in_threadpool(agent._apply_changes_to_disk, solution_data)
+                        
+                        chat_history.append({"role": "assistant", "content": f"Executed changes on {clean_targets}"})
+                        await websocket.send_json({"type": "success", "message": "✅ Changes applied!"})
+                    else:
+                        chat_history.append({"role": "assistant", "content": "User rejected the proposed changes."})
+                except WebSocketDisconnect:
+                    print("Client disconnected during approval phase.")
+                    break # Exit the loop since connection is gone
+
     except Exception as e:
-        print(f"🔥 Server Error: {e}")
         await websocket.send_json({"type": "error", "message": str(e)})
+    except Exception as e:
+        # Only try to send an error if the websocket is still open
+        print(f"🔥 Server Error: {e}")
+        try:
+            await websocket.send_json({"type": "error", "message": str(e)})
+        except:
+            pass # Socket is already closed

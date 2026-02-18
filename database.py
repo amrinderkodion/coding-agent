@@ -10,7 +10,7 @@ class Project(Base):
     id = Column(Integer, primary_key=True)
     name = Column(String, unique=True)
     root_path = Column(String)
-    files = relationship("CodeFile", back_populates="project")
+    files = relationship("CodeFile", back_populates="project", cascade="all, delete-orphan")
 
 class CodeFile(Base):
     __tablename__ = 'code_files'

@@ -1,58 +1,101 @@
-# llm_interface.py
+import os
+import json
+import requests
 from google import genai
 from google.genai import types
-import os
 from dotenv import load_dotenv
 
 load_dotenv()
 
 class LLMManager:
     def __init__(self):
-        # NEW: Initialize the Client directly with the API Key
-        self.client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
-        self.pro_model = "gemini-2.5-flash" # or gemini-2.0-pro
-        self.flash_model = "gemini-2.5-flash"
+        # Clients
+        self.gemini_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+        self.openrouter_key = os.getenv("OPENROUTER_API_KEY")
+
+        # State
+        self.provider = "gemini" # Default
+        self.models = {
+            "gemini": "gemini-2.5-flash",
+            "openrouter": "arcee-ai/trinity-large-preview:free"
+        }
+
+    def _format_history(self, history):
+        """Converts list of messages into a readable text block."""
+        if not history:
+            return "No previous conversation."
+        return "\n".join([f"{msg['role'].upper()}: {msg['content']}" for msg in history])
+
+    def _call_openrouter(self, prompt, use_reasoning=True, is_json=False):
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_key}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "model": self.models["openrouter"],
+            "messages": [{"role": "user", "content": prompt}],
+            "reasoning": {"enabled": use_reasoning}
+        }
+        if is_json:
+            payload["response_format"] = {"type": "json_object"}
+
+        response = requests.post(url, headers=headers, data=json.dumps(payload))
+        res_json = response.json()
+        # Return content (OpenRouter usually puts JSON in the 'content' string)
+        return res_json['choices'][0]['message'].get('content', "")
 
     def generate_summary(self, file_content):
-        prompt = f"Technical summary of this code:\n{file_content}"
-        # NEW: Access models through self.client
-        response = self.client.models.generate_content(
-            model=self.flash_model,
-            contents=prompt
-        )
-        return response.text
+        prompt = f"Provide a concise technical summary of this code:\n{file_content}"
+        if self.provider == "gemini":
+            res = self.gemini_client.models.generate_content(model=self.models["gemini"], contents=prompt)
+            return res.text
+        return self._call_openrouter(prompt, use_reasoning=False)
 
-    def plan_task(self, task, context_summary):
-        prompt = f"Task: {task}. Context: {context_summary}. Return JSON list of files."
-        response = self.client.models.generate_content(
-            model=self.pro_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type='application/json'
-            )
-        )
-        return response.text
-
-    def generate_code(self, task, file_contexts):
-        prompt = f"""
-        TASK: {task}
-        CONTEXT: {file_contexts}
+    def plan_task(self, task, context_summary, history=[]):
+        # INJECT HISTORY HERE
+        history_text = self._format_history(history)
         
-        Return a JSON object exactly in this format:
-        {{
-            "files": [
-                {{
-                    "filename": "name_of_file.py",
-                    "content": "full code string here"
-                }}
-            ]
-        }}
+        prompt = f"""
+        HISTORY OF CONVERSATION:
+        {history_text}
+        
+        CURRENT TASK: {task}
+        
+        PROJECT CONTEXT:
+        {context_summary}
+        
+        Based on the history and context, return a JSON list of relative file paths to modify.
         """
-        response = self.client.models.generate_content(
-            model=self.pro_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type='application/json'
+        
+        if self.provider == "gemini":
+            res = self.gemini_client.models.generate_content(
+                model=self.models["gemini"], contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type='application/json')
             )
-        )
-        return response.text
+            return res.text
+        return self._call_openrouter(prompt, use_reasoning=True, is_json=True)
+
+    def generate_code(self, task, file_contexts, history=[]):
+        # INJECT HISTORY HERE
+        history_text = self._format_history(history)
+        
+        prompt = f"""
+        HISTORY OF CONVERSATION:
+        {history_text}
+        
+        CURRENT TASK: {task}
+        
+        FILE CONTEXTS:
+        {file_contexts}
+        
+        Return JSON: {{'files': [{{'filename': '...', 'content': '...'}}]}}
+        """
+        # print(prompt)
+        if self.provider == "gemini":
+            res = self.gemini_client.models.generate_content(
+                model=self.models["gemini"], contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type='application/json')
+            )
+            return res.text
+        return self._call_openrouter(prompt, use_reasoning=True, is_json=True)
