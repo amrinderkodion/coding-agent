@@ -15,7 +15,7 @@ class Project(Base):
 class CodeFile(Base):
     __tablename__ = 'code_files'
     id = Column(Integer, primary_key=True)
-    project_id = Column(Integer, ForeignKey('projects.id'))
+    project_id = Column(Integer, ForeignKey('projects.id', ondelete='CASCADE'))
     file_path = Column(String)  # Relative path
     content = Column(Text)      # Full code
     summary = Column(Text)      # AI generated summary
