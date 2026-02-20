@@ -26,6 +26,21 @@ class Orchestrator:
             self.db.commit()
         self.project_id = proj.id
 
+    def get_project_context(self):
+        """
+        Gathers all file paths and their summaries from the database 
+        to give the LLM a 'map' of the project.
+        """
+        from database import CodeFile # Import here to avoid circular imports if necessary
+        
+        all_files = self.db.query(CodeFile).filter_by(project_id=self.project_id).all()
+        
+        context_parts = []
+        for f in all_files:
+            context_parts.append(f"File: {f.file_path}\nSummary: {f.summary}")
+            
+        return "\n\n".join(context_parts)
+
     def sync_files(self):
         """Scans disk for ALL file types (except ignored ones)."""
         # List of folders/extensions to ignore to avoid bloating the DB

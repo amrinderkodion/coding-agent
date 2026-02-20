@@ -16,9 +16,10 @@ export default function App() {
   const logsEndRef = React.useRef(null);
   const [terminalTask, setTerminalTask] = useState(null);
   const [activeProject, setActiveProject] = useState(null);
-  const [selectedFile, setSelectedFile] = useState(null);
   const fileInputRef = React.useRef(null);
-  const [attachments, setAttachments] = useState([]); // Array of {file, type, data}
+  const [attachments, setAttachments] = useState([]); 
+  const [activeWorkflow, setActiveWorkflow] = useState(null); // { id, prompt, status, steps: [] }
+  const [isPaused, setIsPaused] = useState(false);
 
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -45,6 +46,15 @@ export default function App() {
       if (data.type === "terminal_result") {
           setLogs(p => [...p, { text: `Terminal Output: ${data.output}`, type: 'bot' }]);
           setTerminalTask(null);
+      }
+      if (data.type === "workflow_update") {
+        setActiveWorkflow(data.workflow);
+      }
+      if (data.type === "step_completed") {
+        setActiveWorkflow(prev => ({
+          ...prev,
+          steps: prev.steps.map(s => s.id === data.step_id ? { ...s, status: 'completed' } : s)
+        }));
       }
     };
     setSocket(ws);
@@ -76,14 +86,19 @@ export default function App() {
     setAttachments([]);
   };
 
-  const handleSwitchProject = (name, path) => {
+  const handleSwitchProject = (name, path, id) => {
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({
         type: 'switch_project',
         name: name,
-        path: path
+        path: path,
+        project_id: id
       }));
-      setActiveProject({ name, path }); // Track that a project is now active
+      socket.send(JSON.stringify({
+        type: 'get_active_workflow',
+        project_id: id
+      }));
+      setActiveProject({ name, path, id });
       setLogs(prev => [...prev, { type: 'bot', text: `📁 Switching to ${name}...` }]);
     }
   };
@@ -141,7 +156,7 @@ export default function App() {
         <div className="flex-1 space-y-2">
           {projects.map(p => (
             <div key={p.id} className="group flex justify-between items-center bg-slate-900/50 p-2 rounded border border-slate-800 hover:border-blue-500 transition-colors">
-              <button onClick={() => handleSwitchProject(p.name,p.path)} className="text-sm truncate flex-1 text-left">{p.name}</button>
+              <button onClick={() => handleSwitchProject(p.name,p.path,p.id)} className="text-sm truncate flex-1 text-left">{p.name}</button>
               <button onClick={() => handleAction("delete_project", { id: p.id })} className="text-red-500 opacity-0 group-hover:opacity-100 p-1"><Trash2 size={14}/></button>
             </div>
           ))}
@@ -234,6 +249,48 @@ export default function App() {
               ))}
               <div ref={logsEndRef} />
             </div>
+            {activeWorkflow && (
+              <div className="mb-4 bg-slate-900 border border-blue-500/30 rounded-lg p-4 shadow-lg">
+                <div className="flex justify-between items-center mb-3">
+                  <h3 className="text-sm font-bold text-blue-400 uppercase tracking-widest">Active Workflow</h3>
+                  <div className="flex gap-2">
+                    {activeWorkflow.status === "failed" && (
+                      <button 
+                        onClick={() => handleAction("retry_workflow", { workflow_id: activeWorkflow.id })}
+                        className="text-xs bg-amber-600 px-2 py-1 rounded hover:bg-amber-500"
+                      >
+                        Retry Failed Step
+                      </button>
+                    )}
+                    <button 
+                      onClick={() => handleAction("stop_workflow", { workflow_id: activeWorkflow.id })}
+                      className="text-xs bg-red-600/20 text-red-400 border border-red-500/50 px-2 py-1 rounded hover:bg-red-600/40"
+                    >
+                      Stop & Save
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  {activeWorkflow.steps.map((step) => (
+                    <div key={step.id} className="flex items-center gap-3 text-sm">
+                      {step.status === 'completed' ? <Check size={14} className="text-green-500" /> : 
+                      step.status === 'running' ? <div className="w-3 h-3 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" /> :
+                      step.status === 'failed' ? <X size={14} className="text-red-500" /> :
+                      <div className="w-3 h-3 rounded-full bg-slate-700" />}
+                      
+                      <span className={`flex-1 ${step.status === 'pending' ? 'text-slate-500' : 'text-slate-200'}`}>
+                        {step.description}
+                      </span>
+                      
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                        {step.action_type}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="p-4 bg-slate-950 border-t border-slate-800 shrink-0">
               <div className="mx-auto flex flex-col gap-2">
                 
@@ -341,7 +398,7 @@ export default function App() {
                 Deny
               </button>
               <button 
-                onClick={() => socket.send(JSON.stringify({type: 'terminal_approval', approved: true, command: terminalTask.command}))}
+                onClick={() => socket.send(JSON.stringify({type: 'terminal_approval', approved: true, command: terminalTask.command, step_id: terminalTask.step_id, description: terminalTask.description, os: terminalTask.os }))}
                 className="flex-1 p-2 bg-amber-600 text-white rounded font-bold hover:bg-amber-500 transition-colors"
               >
                 Execute Command

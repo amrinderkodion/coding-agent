@@ -58,56 +58,84 @@ class LLMManager:
             res = self.gemini_client.models.generate_content(model=self.models["gemini"], contents=prompt)
             return res.text
         return self._call_openrouter(prompt, use_reasoning=False)
+    
+    def _clean_json(self, text):
+        """Removes markdown code blocks (```json ... ```) if the LLM includes them."""
+        text = text.strip()
+        if text.startswith("```"):
+            # Remove start backticks
+            text = text.split("```", 1)[-1]
+            if text.startswith("json"):
+                text = text[4:]
+            # Remove end backticks
+            text = text.rsplit("```", 1)[0]
+        return text.strip()
 
     def plan_task(self, task, context_summary, history=[], images=[]):
         history_text = self._format_history(history)
         
-        # Updated Prompt: Ask the model to DECIDE between Chat or Edit
         prompt = f"""
-        HISTORY:
+        HISTORY OF CONVERSATION:
         {history_text}
         
-        TASK: {task}
+        CURRENT TASK: {task}
         
         PROJECT CONTEXT:
         {context_summary}
         
-        DECISION TIME:
-        1. If the user is asking a question or explanation, return:
-           {{ "action": "chat", "response": "Your answer here (markdown supported)" }}
-           
-        2. If the user wants to modify, create, or delete code, return:
-           {{ "action": "edit", "files": ["path/to/file1.py", "path/to/file2.js"] }}
-
-        3. If it requires a terminal command (installing libs, running tests, etc.):
-           {{ "action": "terminal", "command": "npm install lucide-react", "description": "Installing icons library" }}
-           
-        Return ONLY valid JSON.
+        You are an autonomous AI developer. Your job is to break the CURRENT TASK down into a sequential list of concrete steps.
+        
+        RULES:
+        1. 'action_type' MUST be either "edit" (to modify/create code) or "terminal" (to run commands).
+        2. 'target' MUST be the file path (for 'edit') or the shell command (for 'terminal').
+        3. Do NOT provide the actual code yet. Just the plan.
+        
+        Return ONLY valid JSON matching this exact structure:
+        {{
+            "plan": "A brief summary of your overall strategy.",
+            "steps": [
+                {{
+                    "order": 1,
+                    "action_type": "terminal",
+                    "target": "npm install axios",
+                    "description": "Install HTTP client library"
+                }},
+                {{
+                    "order": 2,
+                    "action_type": "edit",
+                    "target": "src/App.jsx",
+                    "description": "Import axios and create the fetch function"
+                }}
+            ]
+        }}
         """
+        try:
+            if self.provider == "gemini":
+                contents = [prompt]
+                for img in images:
+                    contents.append(types.Part.from_bytes(data=img, mime_type='image/png'))
+                
+                res = self.gemini_client.models.generate_content(
+                    model=self.models["gemini"], 
+                    contents=contents,
+                    config=types.GenerateContentConfig(response_mime_type='application/json')
+                )
+                raw_text = res.text
+            else:
+                # OpenRouter Logic
+                content_parts = [{"type": "text", "text": prompt}]
+                for img in images:
+                    content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}})
+                raw_text = self._call_openrouter(content_parts, use_reasoning=True, is_json=True)
 
-        if self.provider == "gemini":
-            # Google specific Part formatting
-            contents = [prompt]
-            for img_base64 in images:
-                contents.append(types.Part.from_bytes(
-                    data=img_base64,
-                    mime_type='image/png'
-                ))
-            
-            res = self.gemini_client.models.generate_content(
-                model=self.models["gemini"], 
-                contents=contents,
-                config=types.GenerateContentConfig(response_mime_type='application/json')
-            )
-            return res.text
-        else:
-            content_parts = [{"type": "text", "text": prompt}]
-            for img_base64 in images:
-                content_parts.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{img_base64}"}
-                })
-            return self._call_openrouter(content_parts, use_reasoning=True, is_json=True)
+            return self._clean_json(raw_text)
+        except Exception as e:
+            print(f"❌ LLM Planning Error: {e}")
+            # Return a 'safe' failure plan so server.py doesn't crash on json.loads()
+            return json.dumps({
+                "plan": "Error generating plan",
+                "steps": [{"order": 1, "action_type": "chat", "target": "error", "description": f"Failed to plan: {str(e)}"}]
+            })
 
     def generate_code(self, task, file_contexts, history=[], images=[]):
         # INJECT HISTORY HERE
@@ -124,25 +152,31 @@ class LLMManager:
         
         Return JSON: {{'files': [{{'filename': '...', 'content': '...'}}]}}
         """
-        # print(prompt)
-        if self.provider == "gemini":
-            contents = [prompt]
-            for img_base64 in images:
-                contents.append(types.Part.from_bytes(
-                    data=img_base64,
-                    mime_type='image/png'
-                ))
-            
-            res = self.gemini_client.models.generate_content(
-                model=self.models["gemini"], 
-                contents=contents,
-                config=types.GenerateContentConfig(response_mime_type='application/json')
-            )
-            return res.text
-        content_parts = [{"type": "text", "text": prompt}]
-        for img_base64 in images:
-            content_parts.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{img_base64}"}
-            })
-        return self._call_openrouter(content_parts, use_reasoning=True, is_json=True)
+        try:
+            # print(prompt)
+            if self.provider == "gemini":
+                contents = [prompt]
+                for img_base64 in images:
+                    contents.append(types.Part.from_bytes(
+                        data=img_base64,
+                        mime_type='image/png'
+                    ))
+                
+                res = self.gemini_client.models.generate_content(
+                    model=self.models["gemini"], 
+                    contents=contents,
+                    config=types.GenerateContentConfig(response_mime_type='application/json')
+                )
+                raw_text = res.text
+            else:
+                content_parts = [{"type": "text", "text": prompt}]
+                for img_base64 in images:
+                    content_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{img_base64}"}
+                    })
+                raw_text = self._call_openrouter(content_parts, use_reasoning=True, is_json=True)
+            return self._clean_json(raw_text)
+        except Exception as e:
+            print(f"❌ LLM Code Gen Error: {e}")
+            return json.dumps({"files": [], "error": str(e)})
