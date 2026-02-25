@@ -6,6 +6,7 @@ import json
 from starlette.concurrency import run_in_threadpool # <--- CRITICAL for sync tasks
 from workflow_engine import execute_workflow
 from tools.terminal import run_command
+from llm.models import  can_handle_vision
 
 
 init_db()
@@ -86,11 +87,18 @@ class SocketHandler:
     async def handle_change_model(self, msg):
         # Match the frontend key 'model'
         provider = msg.get("model") 
+        if self.agent is None:
+            await self.websocket.send_json({
+                "type": "error", 
+                "message": f"Please select project first",
+                "model": "gemini"
+            })
         if self.agent and provider:
-            self.agent.llm.provider = provider
+            self.agent.llm.provider_name = provider
             await self.websocket.send_json({
                 "type": "status", 
-                "message": f"🤖 Model Switched to: {provider.upper()}"
+                "message": f"🤖 Model Switched to: {provider.upper()}",
+                "model": provider
             })
 
     async def handle_command(self, msg):
@@ -102,6 +110,36 @@ class SocketHandler:
             await self.websocket.send_json({"type": "error", "message": "No active project."})
             return
 
+        preferred_vision_tool = msg.get("vision_model", "gemma_3_27b") 
+        
+        vision_analysis = ""
+        current_key = self.agent.llm.current_model_key
+
+        if images:
+            if not can_handle_vision(current_key):
+                # 1. Inform the user on frontend
+                await self.websocket.send_json({
+                    "type": "status", 
+                    "message": f"🔄 {current_key} is text-only. Analyzing images with {preferred_vision_tool}..."
+                })
+
+                # 2. Get the description using the vision provider
+                from llm import prompts
+                vision_analysis = await run_in_threadpool(
+                    self.agent.llm.providers["openrouter"].generate,
+                    prompts.IMAGE_DESCRIPTION_PROMPT,
+                    images=images,
+                    # Here we temporarily set the model for just this description call
+                    # Note: You'll need a small helper in openrouter.py to handle this 
+                    # or temporarily set self.agent.llm.providers["openrouter"].current_model_key
+                )
+                
+                # 3. Clear images so the main model (Trinity) doesn't see them
+                images = [] 
+                vision_analysis = f"--- VISUAL ANALYSIS ---\n{vision_analysis}\n--- END ---"
+            else:
+                await self.websocket.send_json({"type": "status", "message": "👁️ Using native vision..."})
+                
         self.chat_history.append({"role": "user", "content": prompt})
         
         try:
@@ -113,7 +151,8 @@ class SocketHandler:
                 prompt, 
                 self.chat_history,
                 images, # <--- Pass them along
-                attached_files=attached_files
+                attached_files=attached_files,
+                vision_analysis=vision_analysis
             )
             db = SessionLocal()
             workflow = db.query(Workflow).filter(Workflow.id == workflow_id).first()
@@ -152,20 +191,29 @@ class SocketHandler:
         step_id = msg.get("step_id") # Get the step ID from the frontend
         db = SessionLocal()
         step = db.query(WorkflowStep).filter(WorkflowStep.id == step_id).first()
+        print(step)
         workflow = db.query(Workflow).filter(Workflow.id == step.workflow_id).first()
+        print(workflow)
 
         if msg.get("approved"):
-            res = await run_command(step.target)
-            if res["success"]:
+            print(step.target)
+            if step.target:
+                res = await run_command(step.target)
+                if res["success"]:
+                    step.status = "completed"
+                    db.commit()
+                    # Move to next step via the engine
+                    await execute_workflow(step.workflow_id, self.websocket, self.agent, self.chat_history)
+                else:
+                    step.status = "failed"
+                    step.error_log = res["output"]
+                    workflow.status = "failed"
+                    db.commit()
+            else:
                 step.status = "completed"
                 db.commit()
                 # Move to next step via the engine
                 await execute_workflow(step.workflow_id, self.websocket, self.agent, self.chat_history)
-            else:
-                step.status = "failed"
-                step.error_log = res["output"]
-                workflow.status = "failed"
-                db.commit()
         else:
             # User clicked Deny
             step.status = "failed"
@@ -277,6 +325,86 @@ class SocketHandler:
             "message": "🧹 Chat history cleared."
         })
 
+
+    async def handle_get_project_workflows(self, msg):
+        """Fetches all workflows associated with a specific project."""
+        project_id = msg.get("project_id")
+        db = SessionLocal()
+        try:
+            workflows = (
+                db.query(Workflow)
+                .filter(Workflow.project_id == project_id)
+                .order_by(Workflow.created_at.desc())
+                .all()
+            )
+            
+            results = []
+            for wf in workflows:
+                steps = [
+                    {
+                        "id": s.id, 
+                        "order": s.step_order, 
+                        "status": s.status, 
+                        "description": s.description, 
+                        "action_type": s.action_type
+                    } for s in wf.steps
+                ]
+                results.append({
+                    "id": wf.id,
+                    "status": wf.status,
+                    "created_at": wf.created_at.isoformat() if hasattr(wf, 'created_at') and wf.created_at else None,
+                    "steps": steps
+                })
+                
+            await self.websocket.send_json({
+                "type": "project_workflows",
+                "workflows": results
+            })
+        finally:
+            db.close()
+
+    async def handle_restart_workflow(self, msg):
+        """Resets all steps in a workflow to 'pending' and starts execution from the beginning."""
+        workflow_id = msg.get("workflow_id")
+        db = SessionLocal()
+        try:
+            workflow = db.query(Workflow).filter(Workflow.id == workflow_id).first()
+            if workflow:
+                # Reset all steps to pending and clear errors
+                for step in workflow.steps:
+                    step.status = "pending"
+                    step.error_log = None
+                
+                workflow.status = "running"
+                db.commit()
+                
+                await self.websocket.send_json({"type": "status", "message": "🔄 Workflow restarted from Step 1."})
+                
+                # Start the engine
+                from workflow_engine import execute_workflow
+                await execute_workflow(workflow.id, self.websocket, self.agent, self.chat_history)
+        finally:
+            db.close()
+
+    async def handle_delete_workflow(self, msg):
+        """Removes a workflow and all its steps from the database."""
+        workflow_id = msg.get("workflow_id")
+        db = SessionLocal()
+        try:
+            workflow = db.query(Workflow).filter(Workflow.id == workflow_id).first()
+            if workflow:
+                project_id = workflow.project_id
+                # Steps are typically deleted via cascade, but we'll be explicit
+                db.query(WorkflowStep).filter(WorkflowStep.workflow_id == workflow_id).delete()
+                db.delete(workflow)
+                db.commit()
+                
+                await self.websocket.send_json({"type": "status", "message": "🗑️ Workflow deleted successfully."})
+                # Refresh the list for the frontend
+                await self.handle_get_project_workflows({"project_id": project_id})
+        finally:
+            db.close()
+
 # The "Registry" - Easy to add new features here!
 HANDLERS = {
     "switch_project": "handle_switch_project",
@@ -291,6 +419,9 @@ HANDLERS = {
     "update_step": "handle_update_step",
     "delete_step": "handle_delete_step",
     "clear_chat": "handle_clear_chat",
+    "get_project_workflows": "handle_get_project_workflows",
+    "restart_workflow": "handle_restart_workflow",
+    "delete_workflow": "handle_delete_workflow",
 }
 
 async def broadcast_projects(ws: WebSocket):

@@ -1,6 +1,6 @@
 // components/WorkflowPanel.jsx
 import { useState } from 'react';
-import { Play, Square, CheckCircle2, Circle, Edit2, Check, Trash2 } from 'lucide-react'; // Add Trash2
+import { Play, Square, CheckCircle2, Circle, Edit2, Check, Trash2, Search } from 'lucide-react'; // Add Trash2
 
 
 export default function WorkflowPanel({ workflow, onRetry, onApprove, onStop, onUpdateStep, onDeleteStep}) {
@@ -12,10 +12,15 @@ export default function WorkflowPanel({ workflow, onRetry, onApprove, onStop, on
     setEditingStepId(null);
   };
 
-  if (!workflow) return null;
+  if (!workflow) return (
+    <div className="flex items-center justify-center text-center text-slate-500 flex-col min-h-74/100 space-y-4">
+      <Search size={32} className="mb-4 opacity-20" />
+      <p className="text-sm italic">Select a workflow to view steps</p>
+    </div>
+  )
 
   return (
-    <div className="flex flex-col h-full space-y-4">
+    <div className="flex flex-col min-h-74/100 space-y-4">
       <div className="flex items-center justify-between border-b border-slate-800 pb-4">
         <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest">Plan</h3>
         

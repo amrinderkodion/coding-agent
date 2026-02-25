@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
+import { Trash2, Copy, Settings, Plus } from 'lucide-react';
 import WorkflowPanel from './components/WorkflowPanel';
 import TerminalPermissionModal from './components/TerminalPermissionModal'
 import ProjectSidebar from './components/ProjectSidebar'
 import ChatInterface from './components/ChatInterface'
+import WorkflowManager from './components/WorkflowManager'
 import * as actions from './services/socketActions';
-import { Trash2, Copy, Settings, Plus } from 'lucide-react';
 
 export default function App() {
   const [socket, setSocket] = useState(null);
@@ -19,7 +20,12 @@ export default function App() {
   const fileInputRef = React.useRef(null);
   const [attachments, setAttachments] = useState([]); 
   const [activeWorkflow, setActiveWorkflow] = useState(null); // { id, prompt, status, steps: [] }
+  const [activeTab, setActiveTab] = useState('current');
+  const [allWorkflows, setAllWorkflows] = useState([]);
+  const [AIModel, setAIModel] = useState('gemini');
+  const [visionModel, setVisionModel] = useState('gemma_3_27b'); // <--- New state
 
+  
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
@@ -35,20 +41,30 @@ export default function App() {
           content: data.message, 
           timestamp: new Date().toLocaleTimeString() 
         }]);
+        if (data.model !== undefined) {
+          setAIModel(data.model)
+        }
+      }
+      if (data.type === "project_workflows"){
+        setAllWorkflows(data.workflows);
       }
       if (data.type === "workflow_update") {
         setActiveWorkflow(data.workflow);
+        setAllWorkflows(prev => 
+          prev.map(wf => wf.id === data.workflow.id ? data.workflow : wf)
+        );
       }
       if (data.type === "plan_approval") setActiveWorkflow(data.plan);
       if (data.type === "success" || data.type === "error") {
-        setLogs(p => [...p, {text: data.message, type: 'bot'}]);
+        // setLogs(p => [...p, {text: data.message, type: 'bot'}]);
+        alert(data.message)
       }
       if (data.type === "chat_response") {
             setLogs((prev) => [...prev, { 
                 type: 'ai_chat', 
                 text: data.message 
             }]);
-        }
+      }
       if (data.type === "terminal_approval") setTerminalTask(data);
       if (data.type === "terminal_result") {
           setLogs(p => [...p, { text: `Terminal Output: ${data.output}`, type: 'bot' }]);
@@ -65,6 +81,24 @@ export default function App() {
     return () => ws.close();
   }, []);
 
+
+  useEffect(() => {
+    if (activeProject?.id && socket?.readyState === WebSocket.OPEN) {
+      // Send the request to the backend
+      socket.send(JSON.stringify({
+        type: 'get_project_workflows',
+        project_id: activeProject.id
+      }));
+    }
+  }, [activeProject?.id, socket?.readyState, socket]);
+
+  const handleWorkflowAction = (type, payload) => {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type, ...payload }));
+    }
+  };
+
+
   const handleProjectSwitch = (proj) => {
     setLogs([]); // Clear old logs
     setActiveWorkflow(null); // Clear old workflow
@@ -79,6 +113,7 @@ export default function App() {
   const handleAction = (type, payload) => socket.send(JSON.stringify({ type, ...payload }));
 
   const handleExecutePrompt = () => {
+    if (!prompt.trim() || !socket) return;
     // Separate images from code files for the backend
     const imgs = attachments.filter(a => a.isImage).map(a => a.content);
     const codeFiles = attachments.filter(a => !a.isImage).map(a => ({
@@ -89,7 +124,8 @@ export default function App() {
     handleAction("command", { 
       prompt: prompt, 
       images: imgs, 
-      attached_files: codeFiles 
+      attached_files: codeFiles
+      , visionModel 
     });
     
     setPrompt("");
@@ -122,6 +158,8 @@ export default function App() {
     setLogs([]);
   };
 
+
+
   return (
     <div className="flex h-screen bg-slate-950 text-slate-200 font-sans">
       <ProjectSidebar 
@@ -151,30 +189,74 @@ export default function App() {
 
       {/* 3. Right Panel: Workflow Info */}
       <aside className="w-80 bg-slate-950 p-4 hidden lg:block overflow-y-auto">
-        <div className="flex mb-4 items-center gap-2 px-4 py-2 bg-slate-800/50 rounded-lg border border-slate-700">
-          <select 
-            onChange={(e) => changeModel(e.target.value)}
-            className="bg-transparent text-sm font-medium text-blue-400 focus:outline-none cursor-pointer"
-          >
-            <option value="gemini">Gemini 2.5 Flash</option>
-            <option value="openrouter">OpenRouter (Claude/Llama)</option>
-          </select>
+
+        {/* Right Panel Model Selection Area */}
+        <div className="flex flex-col gap-2 mb-4">
+          {/* Main AI Model Selector (Existing) */}
+          <div className="flex items-center gap-2 px-4 py-2 bg-slate-800/50 rounded-lg border border-slate-700">
+            <select 
+              value={AIModel}
+              onChange={(e) => changeModel(e.target.value)}
+              className="bg-transparent text-sm font-medium text-blue-400 focus:outline-none cursor-pointer flex-1"
+            >
+              <option value="gemini">Gemini 2.5 Flash</option>
+              <option value="openrouter">OpenRouter (Claude/Llama)</option>
+            </select>
+            <button 
+              onClick={handleClearChat}
+              className="flex items-center gap-2 px-3 py-1.5 bg-slate-800 hover:bg-red-900/30 text-slate-400 hover:text-red-400 border border-slate-700 rounded-md text-xs font-bold transition-all"
+              title="Clear chat history"
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+          {/* NEW: Vision Tool Selector (Fallback) */}
+          <div className="flex items-center justify-between px-4 py-2 bg-slate-800/30 rounded-lg border border-slate-800/50">
+            <span className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">Vision Tool:</span>
+            <select 
+              value={visionModel}
+              onChange={(e) => setVisionModel(e.target.value)}
+              className="bg-transparent text-xs font-semibold text-amber-500 focus:outline-none cursor-pointer"
+            >
+              <option value="gemma_3_27b">Gemma 3 27B</option>
+              <option value="qwen_3_vl_30b">Qwen VL Plus</option>
+              <option value="mistral_small_24b">Mistral Small</option>
+              <option value="gemini_flash">Gemini Flash</option>
+            </select>
+          </div>
+        </div>
+
+
+        {activeTab === 'current' ? (
+          <WorkflowPanel 
+            workflow={activeWorkflow} 
+            onRetry={handleRetry}
+            onApprove={handleApprove}
+            onStop={handleStop} 
+            onUpdateStep={handleUpdateStep}
+            onDeleteStep={handleDeleteStep}
+          />) : (
+          <WorkflowManager 
+            workflows={allWorkflows} 
+            onAction={handleWorkflowAction} 
+            activeProject={activeProject} 
+          />
+        )}
+        {/* Tab Switcher */}
+        <div className="flex p-2 bg-slate-900 border-t border-slate-800">
           <button 
-            onClick={handleClearChat}
-            className="flex items-center gap-2 px-3 py-1.5 bg-slate-800 hover:bg-red-900/30 text-slate-400 hover:text-red-400 border border-slate-700 rounded-md text-xs font-bold transition-all"
-            title="Clear chat history"
+            onClick={() => setActiveTab('current')}
+            className={`flex-1 py-2 text-xs rounded ${activeTab === 'current' ? 'bg-slate-800 text-amber-400' : 'text-slate-500'}`}
           >
-            <Trash2 size={14} />
+            Active Plan
+          </button>
+          <button 
+            onClick={() => setActiveTab('history')}
+            className={`flex-1 py-2 text-xs rounded ${activeTab === 'history' ? 'bg-slate-800 text-amber-400' : 'text-slate-500'}`}
+          >
+            History
           </button>
         </div>
-        <WorkflowPanel 
-          workflow={activeWorkflow} 
-          onRetry={handleRetry}
-          onApprove={handleApprove}
-          onStop={handleStop} 
-          onUpdateStep={handleUpdateStep}
-          onDeleteStep={handleDeleteStep}
-        />
       </aside>
 
       <TerminalPermissionModal 

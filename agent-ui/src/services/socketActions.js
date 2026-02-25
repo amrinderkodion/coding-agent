@@ -12,12 +12,13 @@ export const switchProject = (socket, project) => {
   }));
 };
 
-export const sendCommand = (socket, prompt, attachments = []) => {
+export const sendCommand = (socket, prompt, attachments = [], visionModel = 'gemma_3_27b') => {
   if (!socket || !prompt) return;
   socket.send(JSON.stringify({
     type: "command",
     prompt,
-    images: attachments
+    images: attachments,
+    vision_model: visionModel
   }));
 };
 

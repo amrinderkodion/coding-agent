@@ -4,7 +4,7 @@ from database import SessionLocal, Workflow, WorkflowStep
 from tools.editor import apply_code_edits
 
 
-async def execute_workflow(workflow_id: int, websocket, agent, chat_history):
+async def execute_workflow(workflow_id: int, websocket, agent, chat_history, images=[], vision_analysis=""):
     """
     Production-safe workflow executor:
     - No recursion
@@ -59,7 +59,7 @@ async def execute_workflow(workflow_id: int, websocket, agent, chat_history):
                 # ===============================
                 # TERMINAL STEP
                 # ===============================
-                if next_step.action_type == "terminal":
+                if next_step.action_type == "cmd":
                     os_type = platform.system()
 
                     await websocket.send_json({
@@ -83,7 +83,9 @@ async def execute_workflow(workflow_id: int, websocket, agent, chat_history):
                         agent.llm.generate_code,
                         next_step.description,
                         ctx,
-                        chat_history
+                        chat_history,
+                        images=images,
+                        vision_analysis=vision_analysis
                     )
 
                     summary = await apply_code_edits(

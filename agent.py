@@ -13,7 +13,7 @@ class Orchestrator:
         self.llm = LLMManager()
         self.context = ContextManager(self.db, self.project_id)
 
-    def create_workflow_plan(self, prompt_text, chat_history, images=[], attached_files=[]):
+    def create_workflow_plan(self, prompt_text, chat_history, images=[], attached_files=[], vision_analysis=""):
         # 1. Get Project Map
         project_map = self.context.get_full_map()
         
@@ -23,7 +23,8 @@ class Orchestrator:
             context=project_map,
             history=chat_history,
             images=images, # <--- Pass to LLM Manager
-            attached_files=attached_files
+            attached_files=attached_files,
+            vision_analysis=vision_analysis
         )
         
         # 3. Save Workflow to DB
@@ -42,6 +43,7 @@ class Orchestrator:
                 step_order=i + 1,
                 description=step["description"],
                 action_type=step["action_type"], # 'cmd', 'edit', or 'chat'
+                target=step.get("target", ""),
                 status="pending"
             )
             self.db.add(new_step)
@@ -84,7 +86,7 @@ class Orchestrator:
         db = SessionLocal()
         try:
             # Fetch all files associated with this project
-            files = db.query(CodeFile).filter(CodeFile.project_id == self.project_db_id).all()
+            files = db.query(CodeFile).filter(CodeFile.project_id == self.project_id).all()
             
             if not files:
                 return "No files found in the project context."
