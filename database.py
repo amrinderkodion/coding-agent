@@ -48,6 +48,7 @@ class WorkflowStep(Base):
     description = Column(String, nullable=True) # What this step is trying to achieve
     status = Column(String, default="pending") # pending, running, completed, failed
     error_log = Column(Text, nullable=True) # Stores the error if the step fails
+    output = Column(Text, nullable=True)
     
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -3,10 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from agent import Orchestrator
 from database import init_db, CodeFile, Project, SessionLocal, Workflow, WorkflowStep
 import json
+import asyncio
 from starlette.concurrency import run_in_threadpool # <--- CRITICAL for sync tasks
 from workflow_engine import execute_workflow
-from tools.terminal import run_command
 from llm.models import  can_handle_vision
+from tools.terminal import TerminalSession
 
 
 init_db()
@@ -57,18 +58,45 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 class SocketHandler:
+    
     def __init__(self, websocket, agent, chat_history):
         self.websocket = websocket
         self.agent = agent
         self.chat_history = chat_history
 
     async def handle_switch_project(self, msg):
-        project_id = msg.get("project_id")
-        self.agent = Orchestrator(msg["name"], msg["path"],db_id=project_id)
-        self.agent.project_db_id = msg.get("project_id")
-        self.chat_history = []
-        await self.websocket.send_json({"type": "status", "message": f"📁 Active: {msg['name']}"})
-        await broadcast_projects(self.websocket)
+        name = msg.get("name")
+        path = msg.get("path")
+        
+        db = SessionLocal() #
+        try:
+            # 1. Check if project already exists
+            project = db.query(Project).filter(Project.name == name).first()
+            
+            if not project:
+                # 2. Create and Save if new
+                project = Project(name=name, root_path=path)
+                db.add(project)
+                db.commit() # <--- CRITICAL: Data is only saved after commit
+                db.refresh(project) # Gets the auto-generated ID
+                
+            # 3. Initialize the Orchestrator for this project
+            self.agent = Orchestrator(project.name, project.root_path, project.id)
+            self.agent.project_db_id = msg.get("project_id")
+            self.chat_history = []
+            # 4. Notify Frontend and broadcast the new project list
+            await broadcast_projects(self.websocket) # Ensure UI list updates
+            await self.websocket.send_json({
+                "type": "project_switched", 
+                "project_id": project.id,
+                "name": project.name
+            })
+            
+        except Exception as e:
+            db.rollback() # Undo changes if error occurs
+            await self.websocket.send_json({"type": "error", "message": f"Save failed: {str(e)}"})
+        finally:
+            db.close()
     
     async def handle_delete_project(self, msg):
         websocket=self.websocket
@@ -179,51 +207,62 @@ class SocketHandler:
             await self.websocket.send_json({"type": "error", "message": f"Planning failed: {str(e)}"})
 
     async def handle_terminal_approval(self, msg):
-        websocket=self.websocket
-        agent=self.agent
-        if agent is None:
-            await websocket.send_json({
+        approved = msg.get("approved")
+        command = msg.get("command")
+        step_id = msg.get("step_id")
+        
+        # CRITICAL: Ensure we have an agent and path
+        if not self.agent or not self.agent.root_path:
+            await self.websocket.send_json({
                 "type": "error", 
-                "message": "No project selected. Please click a project in the sidebar first."
+                "message": "Agent not initialized. Please select a project first."
             })
             return
-        
-        step_id = msg.get("step_id") # Get the step ID from the frontend
-        db = SessionLocal()
-        step = db.query(WorkflowStep).filter(WorkflowStep.id == step_id).first()
-        print(step)
-        workflow = db.query(Workflow).filter(Workflow.id == step.workflow_id).first()
-        print(workflow)
 
-        if msg.get("approved"):
-            print(step.target)
-            if step.target:
-                res = await run_command(step.target)
-                if res["success"]:
-                    step.status = "completed"
-                    db.commit()
-                    # Move to next step via the engine
-                    await execute_workflow(step.workflow_id, self.websocket, self.agent, self.chat_history)
-                else:
-                    step.status = "failed"
-                    step.error_log = res["output"]
-                    workflow.status = "failed"
-                    db.commit()
-            else:
+        db = SessionLocal()
+        try:
+            step = db.query(WorkflowStep).filter(WorkflowStep.id == step_id).first()
+            if not step:
+                await self.websocket.send_json({"type": "error", "message": "Step not found"})
+                return
+
+            if approved:
+                await self.websocket.send_json({"type": "status", "message": f"🚀 Executing..."})
+                
+                terminal = TerminalSession()
+                # Execute and capture result
+                result_output = await terminal.run_command_stream(
+                    command, 
+                    self.agent.root_path, 
+                    self.websocket
+                )
+
+                # Update database
                 step.status = "completed"
+                step.output = result_output # This is the 'output' column we added
                 db.commit()
-                # Move to next step via the engine
-                await execute_workflow(step.workflow_id, self.websocket, self.agent, self.chat_history)
-        else:
-            # User clicked Deny
-            step.status = "failed"
-            workflow.status = "paused" # Not failed, just paused by user
-            db.commit()
-            await websocket.send_json({"type": "status", "message": "🚫 Workflow paused because terminal action was denied."})
+
+                # Retrigger the engine to find the next step
+                from workflow_engine import execute_workflow
+                asyncio.create_task(execute_workflow(
+                    step.workflow_id, 
+                    self.websocket, 
+                    self.agent, 
+                    self.chat_history
+                ))
+            else:
+                step.status = "failed"
+                step.output = "User denied execution."
+                db.commit()
+                await self.websocket.send_json({"type": "status", "message": "Command cancelled."})
+                
+        except Exception as e:
+            print(f"Error in terminal approval: {e}")
+            await self.websocket.send_json({"type": "error", "message": str(e)})
+        finally:
+            db.close()
+            await broadcast_project_workflows(self.websocket, self.agent.project_id)
         
-        db.close()
-        pass
-    
     async def handle_approve_workflow(self, msg):
         db = SessionLocal()
         workflow = db.query(Workflow).filter(Workflow.id == msg["workflow_id"]).first()
@@ -233,6 +272,7 @@ class SocketHandler:
             # Start the engine
             await self.websocket.send_json({"type": "status", "message": "🚀 Execution started..."})
             await execute_workflow(workflow.id, self.websocket, self.agent, self.chat_history)
+            await broadcast_project_workflows(self.websocket, self.agent.project_id)
         db.close()
 
     async def handle_stop_workflow(self, msg):
@@ -432,4 +472,40 @@ async def broadcast_projects(ws: WebSocket):
         "projects": [{"name": p.name, "path": p.root_path, "id": p.id} for p in projs]
     })
     db.close()
+
+async def broadcast_project_workflows(ws: WebSocket, project_id):
+    """Fetches all workflows associated with a specific project."""
+    db = SessionLocal()
+    try:
+        workflows = (
+            db.query(Workflow)
+            .filter(Workflow.project_id == project_id)
+            .order_by(Workflow.created_at.desc())
+            .all()
+        )
+        
+        results = []
+        for wf in workflows:
+            steps = [
+                {
+                    "id": s.id, 
+                    "order": s.step_order, 
+                    "status": s.status, 
+                    "description": s.description, 
+                    "action_type": s.action_type
+                } for s in wf.steps
+            ]
+            results.append({
+                "id": wf.id,
+                "status": wf.status,
+                "created_at": wf.created_at.isoformat() if hasattr(wf, 'created_at') and wf.created_at else None,
+                "steps": steps
+            })
+            
+        await ws.send_json({
+            "type": "project_workflows",
+            "workflows": results
+        })
+    finally:
+        db.close()
 

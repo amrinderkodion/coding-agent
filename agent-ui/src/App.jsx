@@ -31,7 +31,7 @@ export default function App() {
   }, [logs]);
 
   useEffect(() => {
-    const ws = new WebSocket("ws://localhost:8000/ws/agent");
+    const ws = new WebSocket("ws://localhost:8001/ws/agent");
     ws.onmessage = (e) => {
       const data = JSON.parse(e.data);
       if (data.type === "project_list") setProjects(data.projects);
@@ -69,6 +69,12 @@ export default function App() {
       if (data.type === "terminal_result") {
           setLogs(p => [...p, { text: `Terminal Output: ${data.output}`, type: 'bot' }]);
           setTerminalTask(null);
+      }
+      if (data.type === "terminal_output") {
+        setLogs(prev => [...prev, {
+          type: 'bot',
+          text: data.data
+        }]);
       }
       if (data.type === "step_completed") {
         setActiveWorkflow(prev => ({
@@ -243,7 +249,7 @@ export default function App() {
           />
         )}
         {/* Tab Switcher */}
-        <div className="flex p-2 bg-slate-900 border-t border-slate-800">
+        <div className="flex mt-2 p-2 bg-slate-900 border-t border-slate-800">
           <button 
             onClick={() => setActiveTab('current')}
             className={`flex-1 py-2 text-xs rounded ${activeTab === 'current' ? 'bg-slate-800 text-amber-400' : 'text-slate-500'}`}

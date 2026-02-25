@@ -12,6 +12,7 @@ add image analysis model to the agent
 uvicorn server:app --reload `
    --reload-dir tools `
    --reload-dir llm `
-   --reload-dir agent-ui
+   --reload-dir agent-ui `
+    --port 8001
 
 
