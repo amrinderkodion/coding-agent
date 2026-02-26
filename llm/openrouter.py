@@ -18,6 +18,8 @@ class OpenRouterProvider(LLMProvider):
         
         # Use provided override or the current model ID
         model_id = MODEL_CONFIG[self.current_model_key]["id"]
+
+        print(model_id)
         
         content_parts = [{"type": "text", "text": prompt}]
         

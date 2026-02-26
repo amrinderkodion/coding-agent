@@ -1,17 +1,27 @@
-# tools/editor_tool.py
+# tools/editor.py
 import os
 
 async def apply_code_edits(root_path, solution_data):
     """
-    Takes the JSON from the LLM and writes the files to disk.
-    solution_data format: {"files": [{"filename": "...", "content": "..."}]}
+    Takes the data from the LLM or Database and writes files to disk.
+    Handles both:
+    1. Direct list: [{"path": "...", "code": "..."}]
+    2. Legacy dict: {"files": [{"filename": "...", "content": "..."}]}
     """
     results = []
-    files = solution_data.get("files", [])
     
+    # 1. Identify the list of files
+    if isinstance(solution_data, list):
+        files = solution_data
+    elif isinstance(solution_data, dict):
+        files = solution_data.get("files", [])
+    else:
+        return "❌ Error: Invalid data format passed to editor."
+
     for file_info in files:
-        filename = file_info.get("filename")
-        content = file_info.get("content")
+        # 2. Support both key naming conventions
+        filename = file_info.get("path") or file_info.get("filename")
+        content = file_info.get("code") or file_info.get("content")
         
         if not filename or content is None:
             continue
@@ -25,8 +35,8 @@ async def apply_code_edits(root_path, solution_data):
         try:
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(content)
-            results.append(f"✅ Updated {filename}")
+            results.append(f"✅ {filename}")
         except Exception as e:
-            results.append(f"❌ Failed to update {filename}: {str(e)}")
+            results.append(f"❌ {filename}: {str(e)}")
             
-    return "\n".join(results)
+    return "Applied: " + ", ".join(results) if results else "No changes applied."

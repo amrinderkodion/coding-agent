@@ -57,3 +57,12 @@ export const retryWorkflow = (socket, workflowId) => {
     workflow_id: workflowId 
   }));
 };
+
+export const approveFileEdits = (socket, task, approved) => {
+  if (!socket) return;
+  socket.send(JSON.stringify({
+    type: 'file_approval',
+    approved: approved,
+    step_id: task.step_id
+  }));
+};

@@ -5,6 +5,7 @@ import TerminalPermissionModal from './components/TerminalPermissionModal'
 import ProjectSidebar from './components/ProjectSidebar'
 import ChatInterface from './components/ChatInterface'
 import WorkflowManager from './components/WorkflowManager'
+import FileApprovalModal from './components/FileApprovalModal'; // <--- NEW
 import * as actions from './services/socketActions';
 
 export default function App() {
@@ -24,6 +25,7 @@ export default function App() {
   const [allWorkflows, setAllWorkflows] = useState([]);
   const [AIModel, setAIModel] = useState('gemini');
   const [visionModel, setVisionModel] = useState('gemma_3_27b'); // <--- New state
+  const [fileTask, setFileTask] = useState(null); // <--- NEW
 
   
   useEffect(() => {
@@ -82,6 +84,9 @@ export default function App() {
           steps: prev.steps.map(s => s.id === data.step_id ? { ...s, status: 'completed' } : s)
         }));
       }
+      if (data.type === "file_approval") {
+        setFileTask(data); // Trigger the multi-file modal
+      }
     };
     setSocket(ws);
     return () => ws.close();
@@ -131,7 +136,7 @@ export default function App() {
       prompt: prompt, 
       images: imgs, 
       attached_files: codeFiles
-      , visionModel 
+      , vision_model: visionModel 
     });
     
     setPrompt("");
@@ -264,6 +269,21 @@ export default function App() {
           </button>
         </div>
       </aside>
+
+      {/* RENDER THE NEW MODAL */}
+      {fileTask && (
+        <FileApprovalModal 
+          task={fileTask}
+          onDeny={() => { 
+            actions.approveFileEdits(socket, fileTask, false);
+            setFileTask(null);
+          }}
+          onApprove={() => {
+            actions.approveFileEdits(socket, fileTask, true);
+            setFileTask(null);
+          }}
+        />
+      )}
 
       <TerminalPermissionModal 
         task={terminalTask}

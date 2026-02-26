@@ -150,7 +150,7 @@ class SocketHandler:
                     "type": "status", 
                     "message": f"🔄 {current_key} is text-only. Analyzing images with {preferred_vision_tool}..."
                 })
-
+                self.agent.llm.providers["openrouter"].current_model_key = preferred_vision_tool
                 # 2. Get the description using the vision provider
                 from llm import prompts
                 vision_analysis = await run_in_threadpool(
@@ -167,7 +167,8 @@ class SocketHandler:
                 vision_analysis = f"--- VISUAL ANALYSIS ---\n{vision_analysis}\n--- END ---"
             else:
                 await self.websocket.send_json({"type": "status", "message": "👁️ Using native vision..."})
-                
+        
+        self.agent.llm.providers["openrouter"].current_model_key = current_key
         self.chat_history.append({"role": "user", "content": prompt})
         
         try:
@@ -445,8 +446,55 @@ class SocketHandler:
         finally:
             db.close()
 
+    async def handle_file_approval(self, msg):
+        step_id = msg.get("step_id")
+        approved = msg.get("approved")
+        
+        db = SessionLocal()
+        try:
+            step = db.query(WorkflowStep).filter(WorkflowStep.id == step_id).first()
+            if not step or not self.agent: return
+
+            if approved:
+                await self.websocket.send_json({"type": "status", "message": "💾 Applying changes to project..."})
+                
+                # Parse the staged JSON from the DB
+                file_updates = json.loads(step.target)
+                if isinstance(file_updates, str): # Double-encoded check
+                    file_updates = json.loads(file_updates)
+                    
+                # Apply to physical file system
+                from tools.editor import apply_code_edits
+                summary = await apply_code_edits(self.agent.root_path, file_updates)
+
+                step.status = "completed"
+                step.output = f"✅ Applied edits to: {summary}"
+                db.commit()
+
+                # Resume workflow
+                asyncio.create_task(execute_workflow(
+                    step.workflow_id, self.websocket, self.agent, self.chat_history
+                ))
+            else:
+                # Handle Denial
+                step.status = "failed"
+                step.output = "REJECTED: User denied these file changes."
+                db.commit()
+                
+                await self.websocket.send_json({
+                    "type": "status", 
+                    "message": "❌ Changes discarded. Workflow stopped."
+                })
+                
+        except Exception as e:
+            await self.websocket.send_json({"type": "error", "message": str(e)})
+        finally:
+            db.close()
+
+
 # The "Registry" - Easy to add new features here!
 HANDLERS = {
+    "file_approval": "handle_file_approval",
     "switch_project": "handle_switch_project",
     "delete_project": "handle_delete_project",
     "change_model": "handle_change_model",

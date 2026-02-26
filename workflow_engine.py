@@ -2,7 +2,9 @@ import platform
 from starlette.concurrency import run_in_threadpool
 from database import SessionLocal, Workflow, WorkflowStep
 from tools.editor import apply_code_edits
-
+import os
+import json
+from starlette.concurrency import run_in_threadpool
 
 async def execute_workflow(workflow_id: int, websocket, agent, chat_history, images=[], vision_analysis=""):
     """
@@ -76,30 +78,66 @@ async def execute_workflow(workflow_id: int, websocket, agent, chat_history, ima
                 # ===============================
                 # EDIT STEP
                 # ===============================
-                elif next_step.action_type == "edit":
-                    ctx = agent.get_project_context()
-
-                    file_updates_raw = await run_in_threadpool(
+                if next_step.action_type == "edit":
+                    await websocket.send_json({"type": "status", "message": "🧠 Generating proposed changes..."})
+                    
+                    raw_edits = await run_in_threadpool(
                         agent.llm.generate_code,
                         next_step.description,
-                        ctx,
+                        agent.get_project_context(),
                         chat_history,
                         images=images,
                         vision_analysis=vision_analysis
                     )
 
-                    summary = await apply_code_edits(
-                        agent.root_path,
-                        file_updates_raw
-                    )
+                    if isinstance(raw_edits, str):
+                        try:
+                            raw_edits = json.loads(raw_edits)
+                        except:
+                            raw_edits = []
+                    
+                    items_to_process = []
+                    if isinstance(raw_edits, dict):
+                        items_to_process = raw_edits.get("files", [])
+                    elif isinstance(raw_edits, list):
+                        items_to_process = raw_edits
+
+                    # 3. STEP THREE: Clean and Normalize each item
+                    final_edits = []
+                    for item in items_to_process:
+                        # This is where 'list object has no attribute get' usually happens 
+                        # if 'item' isn't a dictionary. We skip if it's garbage.
+                        if not isinstance(item, dict):
+                            continue
+
+                        normalized = {
+                            "path": item.get("path") or item.get("filename") or "unknown_file.py",
+                            "code": item.get("code") or item.get("content") or "",
+                            "summary": item.get("summary") or "AI generated update."
+                        }
+                        
+                        # Fetch original code for the Diff
+                        full_path = os.path.join(agent.root_path, normalized["path"])
+                        if os.path.exists(full_path) and os.path.isfile(full_path):
+                            with open(full_path, 'r') as f:
+                                normalized['original_code'] = f.read()
+                        else:
+                            normalized['original_code'] = ""
+
+                        final_edits.append(normalized)
+
+                    # 3. Save the CLEAN list to the DB
+                    next_step.target = json.dumps(final_edits)
+                    next_step.status = "awaiting_approval"
+                    db.commit()
 
                     await websocket.send_json({
-                        "type": "status",
-                        "message": f"📝 Edits applied:\n{summary}"
+                        "type": "file_approval",
+                        "step_id": next_step.id,
+                        "description": next_step.description,
+                        "files": final_edits 
                     })
-
-                    next_step.status = "completed"
-                    db.commit()
+                    return
 
                 # ===============================
                 # CHAT STEP
