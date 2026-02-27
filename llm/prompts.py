@@ -34,6 +34,8 @@ USER REQUEST: {prompt}
 PROJECT CONTEXT (Technical Summaries):
 {context}
 
+FILE CONTEXTS (including signatures): {code_context}
+
 CONVERSATION HISTORY:
 {history}
 
@@ -66,7 +68,7 @@ USER REQUEST: {prompt}
 
 PROJECT CONTEXT (Technical Summaries):
 {context}
-
+FILE CONTEXTS (including signatures): {code_context}
 CONVERSATION HISTORY:
 {history}
 

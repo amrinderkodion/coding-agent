@@ -40,6 +40,7 @@ class LLMManager:
                 vision_analysis=vision_analysis,
                 prompt=prompt_text,
                 context=context,
+                code_context=code_context,
                 history=self._format_history(history)
             )
         else:
@@ -47,6 +48,7 @@ class LLMManager:
             full_prompt = template.format(
                 prompt=prompt_text,
                 context=context,
+                code_context=code_context,
                 history=self._format_history(history)
             )
 
